@@ -1,0 +1,89 @@
+# Build the image and deploy it to the self-hosted server (replaces Zeabur auto-deploy).
+# - Every push builds the image (branch pushes only check that it builds).
+# - Pushes to the default branch also publish the image and deploy it.
+# - Manual run ("Run workflow") can publish a branch build as a verify-<sha> tag without deploying.
+# Server side: /srv/stack/deploy.sh (forced command of the `deploy` SSH user).
+name: deploy
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish this build as verify-<sha> (no deploy)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SERVICE: oversight-ui              # service name in /srv/stack/compose.yaml
+  IMAGE: ghcr.io/psylch/oversight-ui                  # registry/namespace/name, no tag
+  DEPLOY_HOST: 170.106.101.12
+  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decide what to do
+        id: plan
+        run: |
+          if [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"; echo "deploy=true" >> "$GITHUB_OUTPUT"
+            echo "tags=$IMAGE:sha-${GITHUB_SHA::7},$IMAGE:latest" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "${{ inputs.publish }}" = true ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"; echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "tags=$IMAGE:verify-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"; echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "tags=$IMAGE:check" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to registry
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          REG_USER: ${{ startsWith(env.IMAGE, 'ghcr.io/') && github.actor || secrets.REGISTRY_USERNAME }}
+          REG_TOKEN: ${{ startsWith(env.IMAGE, 'ghcr.io/') && secrets.GITHUB_TOKEN || secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [ -z "$REG_TOKEN" ]; then echo "::error::Registry credentials are not set (run the setup script)"; exit 1; fi
+          echo "$REG_TOKEN" | docker login "${IMAGE%%/*}" -u "$REG_USER" --password-stdin
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ steps.plan.outputs.publish == 'true' }}
+          tags: ${{ steps.plan.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy
+        if: steps.plan.outputs.deploy == 'true'
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          REG_USER: ${{ startsWith(env.IMAGE, 'ghcr.io/') && github.actor || secrets.REGISTRY_USERNAME }}
+          REG_TOKEN: ${{ startsWith(env.IMAGE, 'ghcr.io/') && secrets.GITHUB_TOKEN || secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [ -z "$SSH_KEY" ]; then echo "::error::DEPLOY_SSH_KEY is not set (run the setup script)"; exit 1; fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ref="$IMAGE:sha-${GITHUB_SHA::7}"
+          for i in 1 2 3 4 5; do
+            if printf '%s %s\n' "$REG_USER" "$REG_TOKEN" | ssh -i ~/.ssh/deploy -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+                 "deploy@$DEPLOY_HOST" "$SERVICE $ref"; then exit 0; fi
+            echo "deploy attempt $i failed, retrying"; sleep $((i * 10))
+          done
+          exit 1
